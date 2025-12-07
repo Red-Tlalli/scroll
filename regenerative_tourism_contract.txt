@@ -1,0 +1,757 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/security/Pausable.sol";
+import "@openzeppelin/contracts/access/AccessControl.sol";
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+
+/**
+ * @title RegenerativeTourismMarketplace
+ * @notice Smart contract para gestionar reservas y pagos en el marketplace de turismo regenerativo
+ * @dev Implementa escrow, liberación condicional de fondos y distribución 90/10
+ */
+contract RegenerativeTourismMarketplace is ReentrancyGuard, Pausable, AccessControl {
+    using SafeERC20 for IERC20;
+
+    // ============================================
+    // ROLES
+    // ============================================
+    bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
+    bytes32 public constant SUPPORT_TEAM_ROLE = keccak256("SUPPORT_TEAM_ROLE");
+    
+    // ============================================
+    // CONSTANTES
+    // ============================================
+    uint256 public constant PLATFORM_FEE_PERCENTAGE = 10; // 10% para plataforma
+    uint256 public constant COMMUNITY_PERCENTAGE = 90; // 90% para comunidad
+    uint256 public constant PERCENTAGE_DENOMINATOR = 100;
+    uint256 public constant CONFIRMATION_TIMEOUT = 48 hours;
+    
+    // ============================================
+    // ESTRUCTURAS
+    // ============================================
+    
+    enum BookingStatus {
+        PendingConfirmation,  // Esperando confirmación del anfitrión
+        Confirmed,            // Confirmada por anfitrión
+        Completed,            // Experiencia realizada
+        Cancelled,            // Cancelada
+        Refunded              // Fondos reembolsados
+    }
+    
+    enum PaymentMethod {
+        Native,               // ETH o token nativo de Scroll
+        Stablecoin           // USDC, USDT, etc.
+    }
+    
+    struct Booking {
+        uint256 bookingId;
+        address traveler;
+        address host;
+        uint256 totalAmount;
+        uint256 communityAmount;    // 90% del total
+        uint256 platformAmount;     // 10% del total
+        uint256 translatorFee;      // Fee adicional si aplica
+        address translator;         // Dirección del traductor (si aplica)
+        PaymentMethod paymentMethod;
+        address paymentToken;       // Dirección del token (address(0) para nativo)
+        BookingStatus status;
+        uint256 createdAt;
+        uint256 confirmedAt;
+        uint256 completedAt;
+        uint256 experienceDate;
+        bool includesTranslator;
+        string experienceId;        // ID externo de la experiencia (off-chain)
+        string ipfsMetadata;        // Hash IPFS con detalles adicionales
+    }
+    
+    struct Experience {
+        string experienceId;
+        address host;
+        uint256 pricePerPerson;
+        bool isActive;
+        uint256 maxCapacity;
+    }
+    
+    // ============================================
+    // VARIABLES DE ESTADO
+    // ============================================
+    
+    uint256 private _bookingIdCounter;
+    
+    mapping(uint256 => Booking) public bookings;
+    mapping(string => Experience) public experiences;
+    mapping(address => uint256[]) public travelerBookings;
+    mapping(address => uint256[]) public hostBookings;
+    
+    address public platformWallet;
+    mapping(address => bool) public supportedTokens;
+    
+    // Estadísticas
+    uint256 public totalBookingsCreated;
+    uint256 public totalBookingsCompleted;
+    uint256 public totalValueLocked;
+    uint256 public totalCommunityEarnings;
+    uint256 public totalPlatformEarnings;
+    
+    // ============================================
+    // EVENTOS
+    // ============================================
+    
+    event BookingCreated(
+        uint256 indexed bookingId,
+        address indexed traveler,
+        address indexed host,
+        string experienceId,
+        uint256 totalAmount,
+        uint256 timestamp
+    );
+    
+    event BookingConfirmed(
+        uint256 indexed bookingId,
+        address confirmedBy,
+        uint256 timestamp
+    );
+    
+    event BookingCompleted(
+        uint256 indexed bookingId,
+        uint256 communityAmount,
+        uint256 platformAmount,
+        uint256 timestamp
+    );
+    
+    event BookingCancelled(
+        uint256 indexed bookingId,
+        string reason,
+        uint256 timestamp
+    );
+    
+    event FundsRefunded(
+        uint256 indexed bookingId,
+        address indexed traveler,
+        uint256 amount,
+        uint256 timestamp
+    );
+    
+    event ExperienceRegistered(
+        string indexed experienceId,
+        address indexed host,
+        uint256 pricePerPerson
+    );
+    
+    event ExperienceUpdated(
+        string indexed experienceId,
+        bool isActive
+    );
+    
+    event TokenSupportUpdated(
+        address indexed token,
+        bool isSupported
+    );
+    
+    event PlatformWalletUpdated(
+        address indexed oldWallet,
+        address indexed newWallet
+    );
+    
+    event EmergencyWithdrawal(
+        uint256 indexed bookingId,
+        address indexed to,
+        uint256 amount
+    );
+    
+    // ============================================
+    // MODIFICADORES
+    // ============================================
+    
+    modifier onlyTraveler(uint256 _bookingId) {
+        require(bookings[_bookingId].traveler == msg.sender, "Not the traveler");
+        _;
+    }
+    
+    modifier onlyHost(uint256 _bookingId) {
+        require(bookings[_bookingId].host == msg.sender, "Not the host");
+        _;
+    }
+    
+    modifier bookingExists(uint256 _bookingId) {
+        require(bookings[_bookingId].traveler != address(0), "Booking does not exist");
+        _;
+    }
+    
+    // ============================================
+    // CONSTRUCTOR
+    // ============================================
+    
+    constructor(address _platformWallet) {
+        require(_platformWallet != address(0), "Invalid platform wallet");
+        
+        platformWallet = _platformWallet;
+        
+        _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
+        _grantRole(ADMIN_ROLE, msg.sender);
+        _grantRole(SUPPORT_TEAM_ROLE, msg.sender);
+    }
+    
+    // ============================================
+    // FUNCIONES PRINCIPALES
+    // ============================================
+    
+    /**
+     * @notice Registra una nueva experiencia en el contrato
+     * @param _experienceId ID único de la experiencia (generado off-chain)
+     * @param _pricePerPerson Precio por persona en wei o unidades del token
+     * @param _maxCapacity Capacidad máxima de personas
+     */
+    function registerExperience(
+        string memory _experienceId,
+        uint256 _pricePerPerson,
+        uint256 _maxCapacity
+    ) external whenNotPaused {
+        require(bytes(_experienceId).length > 0, "Invalid experience ID");
+        require(_pricePerPerson > 0, "Price must be greater than 0");
+        require(_maxCapacity > 0, "Max capacity must be greater than 0");
+        require(experiences[_experienceId].host == address(0), "Experience already registered");
+        
+        experiences[_experienceId] = Experience({
+            experienceId: _experienceId,
+            host: msg.sender,
+            pricePerPerson: _pricePerPerson,
+            isActive: true,
+            maxCapacity: _maxCapacity
+        });
+        
+        emit ExperienceRegistered(_experienceId, msg.sender, _pricePerPerson);
+    }
+    
+    /**
+     * @notice Crea una reserva con pago en token nativo (ETH en Scroll)
+     * @param _experienceId ID de la experiencia
+     * @param _numberOfPeople Número de personas
+     * @param _experienceDate Timestamp de la fecha de la experiencia
+     * @param _includesTranslator Si incluye servicio de traducción
+     * @param _translatorFee Fee del traductor (si aplica)
+     * @param _translator Dirección del traductor (si aplica)
+     * @param _ipfsMetadata Hash IPFS con metadata adicional
+     */
+    function createBookingNative(
+        string memory _experienceId,
+        uint256 _numberOfPeople,
+        uint256 _experienceDate,
+        bool _includesTranslator,
+        uint256 _translatorFee,
+        address _translator,
+        string memory _ipfsMetadata
+    ) external payable whenNotPaused nonReentrant {
+        Experience memory exp = experiences[_experienceId];
+        require(exp.host != address(0), "Experience not found");
+        require(exp.isActive, "Experience is not active");
+        require(_numberOfPeople > 0 && _numberOfPeople <= exp.maxCapacity, "Invalid number of people");
+        require(_experienceDate > block.timestamp, "Experience date must be in the future");
+        
+        uint256 baseAmount = exp.pricePerPerson * _numberOfPeople;
+        uint256 totalAmount = baseAmount + _translatorFee;
+        
+        require(msg.value == totalAmount, "Incorrect payment amount");
+        
+        if (_includesTranslator) {
+            require(_translator != address(0), "Invalid translator address");
+            require(_translatorFee > 0, "Translator fee must be greater than 0");
+        }
+        
+        _createBooking(
+            exp.host,
+            baseAmount,
+            _translatorFee,
+            _translator,
+            PaymentMethod.Native,
+            address(0),
+            _experienceId,
+            _experienceDate,
+            _includesTranslator,
+            _ipfsMetadata
+        );
+    }
+    
+    /**
+     * @notice Crea una reserva con pago en stablecoin (USDC, USDT)
+     * @param _experienceId ID de la experiencia
+     * @param _numberOfPeople Número de personas
+     * @param _experienceDate Timestamp de la fecha de la experiencia
+     * @param _includesTranslator Si incluye servicio de traducción
+     * @param _translatorFee Fee del traductor (si aplica)
+     * @param _translator Dirección del traductor (si aplica)
+     * @param _paymentToken Dirección del token ERC20
+     * @param _ipfsMetadata Hash IPFS con metadata adicional
+     */
+    function createBookingToken(
+        string memory _experienceId,
+        uint256 _numberOfPeople,
+        uint256 _experienceDate,
+        bool _includesTranslator,
+        uint256 _translatorFee,
+        address _translator,
+        address _paymentToken,
+        string memory _ipfsMetadata
+    ) external whenNotPaused nonReentrant {
+        require(supportedTokens[_paymentToken], "Token not supported");
+        
+        Experience memory exp = experiences[_experienceId];
+        require(exp.host != address(0), "Experience not found");
+        require(exp.isActive, "Experience is not active");
+        require(_numberOfPeople > 0 && _numberOfPeople <= exp.maxCapacity, "Invalid number of people");
+        require(_experienceDate > block.timestamp, "Experience date must be in the future");
+        
+        uint256 baseAmount = exp.pricePerPerson * _numberOfPeople;
+        uint256 totalAmount = baseAmount + _translatorFee;
+        
+        if (_includesTranslator) {
+            require(_translator != address(0), "Invalid translator address");
+            require(_translatorFee > 0, "Translator fee must be greater than 0");
+        }
+        
+        // Transfer tokens from traveler to contract (escrow)
+        IERC20(_paymentToken).safeTransferFrom(msg.sender, address(this), totalAmount);
+        
+        _createBooking(
+            exp.host,
+            baseAmount,
+            _translatorFee,
+            _translator,
+            PaymentMethod.Stablecoin,
+            _paymentToken,
+            _experienceId,
+            _experienceDate,
+            _includesTranslator,
+            _ipfsMetadata
+        );
+    }
+    
+    /**
+     * @notice Confirma una reserva (solo el anfitrión o equipo de soporte)
+     * @param _bookingId ID de la reserva
+     */
+    function confirmBooking(uint256 _bookingId) 
+        external 
+        bookingExists(_bookingId) 
+        whenNotPaused 
+    {
+        Booking storage booking = bookings[_bookingId];
+        
+        require(
+            booking.host == msg.sender || hasRole(SUPPORT_TEAM_ROLE, msg.sender),
+            "Only host or support team can confirm"
+        );
+        require(booking.status == BookingStatus.PendingConfirmation, "Booking not pending confirmation");
+        require(block.timestamp <= booking.createdAt + CONFIRMATION_TIMEOUT, "Confirmation timeout exceeded");
+        
+        booking.status = BookingStatus.Confirmed;
+        booking.confirmedAt = block.timestamp;
+        
+        emit BookingConfirmed(_bookingId, msg.sender, block.timestamp);
+    }
+    
+    /**
+     * @notice Marca una reserva como completada y libera fondos
+     * @param _bookingId ID de la reserva
+     */
+    function completeBooking(uint256 _bookingId) 
+        external 
+        bookingExists(_bookingId) 
+        whenNotPaused 
+        nonReentrant 
+    {
+        Booking storage booking = bookings[_bookingId];
+        
+        require(
+            booking.host == msg.sender || hasRole(SUPPORT_TEAM_ROLE, msg.sender),
+            "Only host or support team can complete"
+        );
+        require(booking.status == BookingStatus.Confirmed, "Booking not confirmed");
+        require(block.timestamp >= booking.experienceDate, "Experience date not reached");
+        
+        booking.status = BookingStatus.Completed;
+        booking.completedAt = block.timestamp;
+        
+        // Liberar fondos con distribución 90/10
+        _releaseFunds(_bookingId);
+        
+        // Actualizar estadísticas
+        totalBookingsCompleted++;
+        totalCommunityEarnings += booking.communityAmount;
+        totalPlatformEarnings += booking.platformAmount;
+        totalValueLocked -= booking.totalAmount;
+        
+        emit BookingCompleted(
+            _bookingId,
+            booking.communityAmount,
+            booking.platformAmount,
+            block.timestamp
+        );
+    }
+    
+    /**
+     * @notice Cancela una reserva y reembolsa al viajero
+     * @param _bookingId ID de la reserva
+     * @param _reason Razón de cancelación
+     */
+    function cancelBooking(uint256 _bookingId, string memory _reason) 
+        external 
+        bookingExists(_bookingId) 
+        whenNotPaused 
+        nonReentrant 
+    {
+        Booking storage booking = bookings[_bookingId];
+        
+        require(
+            booking.traveler == msg.sender || 
+            booking.host == msg.sender || 
+            hasRole(SUPPORT_TEAM_ROLE, msg.sender),
+            "Not authorized to cancel"
+        );
+        
+        require(
+            booking.status == BookingStatus.PendingConfirmation || 
+            booking.status == BookingStatus.Confirmed,
+            "Booking cannot be cancelled"
+        );
+        
+        booking.status = BookingStatus.Cancelled;
+        
+        // Reembolsar fondos
+        _refundTraveler(_bookingId);
+        
+        totalValueLocked -= booking.totalAmount;
+        
+        emit BookingCancelled(_bookingId, _reason, block.timestamp);
+    }
+    
+    /**
+     * @notice Cancela automáticamente reservas sin confirmar después del timeout
+     * @param _bookingId ID de la reserva
+     */
+    function autoCancel Booking(uint256 _bookingId) 
+        external 
+        bookingExists(_bookingId) 
+        whenNotPaused 
+        nonReentrant 
+    {
+        Booking storage booking = bookings[_bookingId];
+        
+        require(booking.status == BookingStatus.PendingConfirmation, "Booking already confirmed or cancelled");
+        require(block.timestamp > booking.createdAt + CONFIRMATION_TIMEOUT, "Timeout not exceeded");
+        
+        booking.status = BookingStatus.Cancelled;
+        
+        _refundTraveler(_bookingId);
+        
+        totalValueLocked -= booking.totalAmount;
+        
+        emit BookingCancelled(_bookingId, "Auto-cancelled: confirmation timeout", block.timestamp);
+    }
+    
+    // ============================================
+    // FUNCIONES INTERNAS
+    // ============================================
+    
+    function _createBooking(
+        address _host,
+        uint256 _baseAmount,
+        uint256 _translatorFee,
+        address _translator,
+        PaymentMethod _paymentMethod,
+        address _paymentToken,
+        string memory _experienceId,
+        uint256 _experienceDate,
+        bool _includesTranslator,
+        string memory _ipfsMetadata
+    ) internal {
+        uint256 communityAmount = (_baseAmount * COMMUNITY_PERCENTAGE) / PERCENTAGE_DENOMINATOR;
+        uint256 platformAmount = _baseAmount - communityAmount;
+        uint256 totalAmount = _baseAmount + _translatorFee;
+        
+        uint256 newBookingId = ++_bookingIdCounter;
+        
+        bookings[newBookingId] = Booking({
+            bookingId: newBookingId,
+            traveler: msg.sender,
+            host: _host,
+            totalAmount: totalAmount,
+            communityAmount: communityAmount,
+            platformAmount: platformAmount,
+            translatorFee: _translatorFee,
+            translator: _translator,
+            paymentMethod: _paymentMethod,
+            paymentToken: _paymentToken,
+            status: BookingStatus.PendingConfirmation,
+            createdAt: block.timestamp,
+            confirmedAt: 0,
+            completedAt: 0,
+            experienceDate: _experienceDate,
+            includesTranslator: _includesTranslator,
+            experienceId: _experienceId,
+            ipfsMetadata: _ipfsMetadata
+        });
+        
+        travelerBookings[msg.sender].push(newBookingId);
+        hostBookings[_host].push(newBookingId);
+        
+        totalBookingsCreated++;
+        totalValueLocked += totalAmount;
+        
+        emit BookingCreated(
+            newBookingId,
+            msg.sender,
+            _host,
+            _experienceId,
+            totalAmount,
+            block.timestamp
+        );
+    }
+    
+    function _releaseFunds(uint256 _bookingId) internal {
+        Booking memory booking = bookings[_bookingId];
+        
+        if (booking.paymentMethod == PaymentMethod.Native) {
+            // Transferir a anfitrión (90%)
+            (bool successHost, ) = booking.host.call{value: booking.communityAmount}("");
+            require(successHost, "Host transfer failed");
+            
+            // Transferir a plataforma (10%)
+            (bool successPlatform, ) = platformWallet.call{value: booking.platformAmount}("");
+            require(successPlatform, "Platform transfer failed");
+            
+            // Transferir fee de traductor si aplica
+            if (booking.includesTranslator && booking.translatorFee > 0) {
+                (bool successTranslator, ) = booking.translator.call{value: booking.translatorFee}("");
+                require(successTranslator, "Translator transfer failed");
+            }
+        } else {
+            IERC20 token = IERC20(booking.paymentToken);
+            
+            // Transferir a anfitrión (90%)
+            token.safeTransfer(booking.host, booking.communityAmount);
+            
+            // Transferir a plataforma (10%)
+            token.safeTransfer(platformWallet, booking.platformAmount);
+            
+            // Transferir fee de traductor si aplica
+            if (booking.includesTranslator && booking.translatorFee > 0) {
+                token.safeTransfer(booking.translator, booking.translatorFee);
+            }
+        }
+    }
+    
+    function _refundTraveler(uint256 _bookingId) internal {
+        Booking storage booking = bookings[_bookingId];
+        booking.status = BookingStatus.Refunded;
+        
+        if (booking.paymentMethod == PaymentMethod.Native) {
+            (bool success, ) = booking.traveler.call{value: booking.totalAmount}("");
+            require(success, "Refund failed");
+        } else {
+            IERC20(booking.paymentToken).safeTransfer(booking.traveler, booking.totalAmount);
+        }
+        
+        emit FundsRefunded(_bookingId, booking.traveler, booking.totalAmount, block.timestamp);
+    }
+    
+    // ============================================
+    // FUNCIONES DE ADMINISTRACIÓN
+    // ============================================
+    
+    /**
+     * @notice Actualiza el estado de una experiencia
+     * @param _experienceId ID de la experiencia
+     * @param _isActive Nuevo estado
+     */
+    function updateExperienceStatus(string memory _experienceId, bool _isActive) 
+        external 
+    {
+        Experience storage exp = experiences[_experienceId];
+        require(exp.host == msg.sender || hasRole(ADMIN_ROLE, msg.sender), "Not authorized");
+        
+        exp.isActive = _isActive;
+        
+        emit ExperienceUpdated(_experienceId, _isActive);
+    }
+    
+    /**
+     * @notice Añade o remueve soporte para un token
+     * @param _token Dirección del token
+     * @param _isSupported Si está soportado o no
+     */
+    function setSupportedToken(address _token, bool _isSupported) 
+        external 
+        onlyRole(ADMIN_ROLE) 
+    {
+        require(_token != address(0), "Invalid token address");
+        supportedTokens[_token] = _isSupported;
+        
+        emit TokenSupportUpdated(_token, _isSupported);
+    }
+    
+    /**
+     * @notice Actualiza la dirección de la wallet de la plataforma
+     * @param _newPlatformWallet Nueva dirección
+     */
+    function updatePlatformWallet(address _newPlatformWallet) 
+        external 
+        onlyRole(ADMIN_ROLE) 
+    {
+        require(_newPlatformWallet != address(0), "Invalid address");
+        
+        address oldWallet = platformWallet;
+        platformWallet = _newPlatformWallet;
+        
+        emit PlatformWalletUpdated(oldWallet, _newPlatformWallet);
+    }
+    
+    /**
+     * @notice Pausa el contrato (emergencia)
+     */
+    function pause() external onlyRole(ADMIN_ROLE) {
+        _pause();
+    }
+    
+    /**
+     * @notice Reanuda el contrato
+     */
+    function unpause() external onlyRole(ADMIN_ROLE) {
+        _unpause();
+    }
+    
+    /**
+     * @notice Función de emergencia para liberar fondos atascados
+     * @param _bookingId ID de la reserva
+     * @param _to Dirección destino
+     */
+    function emergencyWithdraw(uint256 _bookingId, address _to) 
+        external 
+        onlyRole(ADMIN_ROLE) 
+        nonReentrant 
+    {
+        require(_to != address(0), "Invalid address");
+        Booking memory booking = bookings[_bookingId];
+        
+        require(
+            booking.status != BookingStatus.Completed && 
+            booking.status != BookingStatus.Refunded,
+            "Booking already processed"
+        );
+        
+        bookings[_bookingId].status = BookingStatus.Refunded;
+        
+        if (booking.paymentMethod == PaymentMethod.Native) {
+            (bool success, ) = _to.call{value: booking.totalAmount}("");
+            require(success, "Emergency withdrawal failed");
+        } else {
+            IERC20(booking.paymentToken).safeTransfer(_to, booking.totalAmount);
+        }
+        
+        totalValueLocked -= booking.totalAmount;
+        
+        emit EmergencyWithdrawal(_bookingId, _to, booking.totalAmount);
+    }
+    
+    // ============================================
+    // FUNCIONES DE CONSULTA
+    // ============================================
+    
+    /**
+     * @notice Obtiene las reservas de un viajero
+     * @param _traveler Dirección del viajero
+     */
+    function getTravelerBookings(address _traveler) 
+        external 
+        view 
+        returns (uint256[] memory) 
+    {
+        return travelerBookings[_traveler];
+    }
+    
+    /**
+     * @notice Obtiene las reservas de un anfitrión
+     * @param _host Dirección del anfitrión
+     */
+    function getHostBookings(address _host) 
+        external 
+        view 
+        returns (uint256[] memory) 
+    {
+        return hostBookings[_host];
+    }
+    
+    /**
+     * @notice Obtiene información completa de una reserva
+     * @param _bookingId ID de la reserva
+     */
+    function getBookingDetails(uint256 _bookingId) 
+        external 
+        view 
+        bookingExists(_bookingId)
+        returns (Booking memory) 
+    {
+        return bookings[_bookingId];
+    }
+    
+    /**
+     * @notice Obtiene información de una experiencia
+     * @param _experienceId ID de la experiencia
+     */
+    function getExperience(string memory _experienceId) 
+        external 
+        view 
+        returns (Experience memory) 
+    {
+        return experiences[_experienceId];
+    }
+    
+    /**
+     * @notice Verifica si una reserva puede ser cancelada automáticamente
+     * @param _bookingId ID de la reserva
+     */
+    function canAutoCancel(uint256 _bookingId) 
+        external 
+        view 
+        bookingExists(_bookingId)
+        returns (bool) 
+    {
+        Booking memory booking = bookings[_bookingId];
+        return booking.status == BookingStatus.PendingConfirmation && 
+               block.timestamp > booking.createdAt + CONFIRMATION_TIMEOUT;
+    }
+    
+    /**
+     * @notice Obtiene estadísticas generales del contrato
+     */
+    function getStats() 
+        external 
+        view 
+        returns (
+            uint256 _totalBookingsCreated,
+            uint256 _totalBookingsCompleted,
+            uint256 _totalValueLocked,
+            uint256 _totalCommunityEarnings,
+            uint256 _totalPlatformEarnings
+        ) 
+    {
+        return (
+            totalBookingsCreated,
+            totalBookingsCompleted,
+            totalValueLocked,
+            totalCommunityEarnings,
+            totalPlatformEarnings
+        );
+    }
+    
+    // ============================================
+    // RECEIVE FUNCTION
+    // ============================================
+    
+    receive() external payable {
+        revert("Direct transfers not allowed");
+    }
+}
